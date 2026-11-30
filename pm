@@ -41,6 +41,14 @@ Environment:
   PM_AGENT          default agent identity
   PM_CLAIM_SETTLE   seconds to wait for competing claims to settle (default 3)
   PM_LABEL_PREFIX   status label prefix (default "pm")
+  PM_TRUSTED_USERS  extra comma-separated GitHub logins whose comments are
+                    trusted (e.g. a bot account the agents post as)
+
+Trust model:
+  Anyone can comment on a public repo's issues, so pm only reads comments
+  written by the repo OWNER / MEMBERs / COLLABORATORs, the identity pm itself
+  is running as, and PM_TRUSTED_USERS. Everything else is ignored: it can't
+  claim tickets, spoof ownership, or reach an agent's prompt via `pm show`.
 
 Exit codes:
   0 success · 2 nothing to do (no claimable ticket / lost every race) · 1 error
@@ -187,10 +195,67 @@ def issue_priority_rank(issue):
     return len(PRIORITIES)  # unprioritised sorts last
 
 
-def issue_comments(repo, number):
-    """Return comments with databaseId, createdAt, body — chronological."""
-    data = gh_api("repos/{repo}/issues/" + str(number) + "/comments", repo=repo)
-    return data or []
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+_self_login_cache = []
+
+
+def self_login():
+    """Login of the identity pm runs as, or None if it can't be determined.
+
+    A GITHUB_TOKEN in Actions can't call /user; its comments are authored by
+    github-actions[bot], so that's who we are there.
+    """
+    if not _self_login_cache:
+        login = None
+        try:
+            login = run_gh(["api", "user", "-q", ".login"]).strip() or None
+        except PMError:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                login = "github-actions[bot]"
+        _self_login_cache.append(login)
+    return _self_login_cache[0]
+
+
+def trusted_logins():
+    users = {u.strip() for u in os.environ.get("PM_TRUSTED_USERS", "").split(",") if u.strip()}
+    me = self_login()
+    if me:
+        users.add(me)
+    return users
+
+
+def is_trusted(item, trusted=None):
+    """True if an issue/comment API object was written by a trusted author."""
+    if item.get("author_association") in TRUSTED_ASSOCIATIONS:
+        return True
+    login = (item.get("user") or {}).get("login")
+    return login in (trusted if trusted is not None else trusted_logins())
+
+
+def gh_api_paginated(path):
+    """GET every page of a list endpoint. Returns one flat list."""
+    out = run_gh(["api", "--paginate", path])
+    items, dec, i = [], json.JSONDecoder(), 0
+    while i < len(out):
+        while i < len(out) and out[i].isspace():
+            i += 1
+        if i >= len(out):
+            break
+        page, i = dec.raw_decode(out, i)
+        items.extend(page)
+    return items
+
+
+def issue_comments(repo, number, include_untrusted=False):
+    """Return comments (id, created_at, body, user, ...) — chronological.
+
+    Only comments by trusted authors are returned unless include_untrusted.
+    """
+    data = gh_api_paginated(f"repos/{repo}/issues/{number}/comments?per_page=100")
+    if include_untrusted:
+        return data
+    trusted = trusted_logins()
+    return [c for c in data if is_trusted(c, trusted)]
 
 
 def parse_marker(body, mark):
@@ -402,7 +467,8 @@ def _attempt_claim(repo, number, agent, settle):
     # Anything already on the issue predates this attempt and belongs to a
     # previous race (won or lost, resolved or abandoned) — never a
     # competitor in this one, no matter how long it's been sitting there.
-    baseline_id = max((c["id"] for c in issue_comments(repo, number)), default=0)
+    baseline_id = max((c["id"] for c in issue_comments(repo, number, include_untrusted=True)),
+                      default=0)
 
     nonce = uuid.uuid4().hex
     add_comment(repo, number,
@@ -554,9 +620,8 @@ def cmd_area(args):
 def cmd_show(args):
     repo = detect_repo(args.repo)
     n = args.number
-    meta = run_gh(["issue", "view", str(n),
-                   "--json", "number,title,state,labels,body,url"], repo=repo)
-    m = json.loads(meta)
+    m = gh_api(f"repos/{repo}/issues/{n}")
+    m["url"] = m.get("html_url", "")
     names = [l["name"] for l in m["labels"]]
     status = next((s for s in STATUS_LABELS if s in names), "(no status)")
     area = next((a.split(":")[1] for a in AREA_LABELS if a in names), "(unset)")
@@ -566,7 +631,12 @@ def cmd_show(args):
     print(f"url: {m['url']}")
     print(f"labels: {', '.join(names) or '-'}")
     print("\n--- body ---")
-    print(m["body"] or "(empty)")
+    if is_trusted(m):
+        print(m["body"] or "(empty)")
+    else:
+        author = (m.get("user") or {}).get("login", "?")
+        print(f"(withheld: written by @{author}, who is not a trusted collaborator; "
+              f"read it on GitHub and rewrite it yourself if it should be worked)")
     print("\n--- history ---")
     for c in issue_comments(repo, n):
         for mark in (CLAIM_MARK, OWNER_MARK, NOTE_MARK):

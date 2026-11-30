@@ -187,3 +187,11 @@ race — useful for `while pm claim; do ...; done` loops) · `1` error.
 - Add your own extra labels with `pm create --label some-label` — they ride
   alongside the `pm:*`/`area:*` labels without interfering.
 ```
+
+## Security: who can steer the agents
+
+On a public repo anyone can comment on issues, so `pm` ignores every comment
+(and withholds any issue body) not written by the repo owner, a member, a
+collaborator, the identity `pm` runs as, or a login listed in
+`PM_TRUSTED_USERS`. Untrusted comments can't claim tickets, fake ownership, or
+reach an agent's prompt through `pm show`.
