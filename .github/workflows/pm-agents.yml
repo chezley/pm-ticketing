@@ -8,10 +8,19 @@
 #   1. Repo settings -> Secrets and variables -> Actions:
 #        ANTHROPIC_API_KEY   (secret)  - key for Claude Code
 #   2. Ensure labels exist:  pm -R <owner/repo> init   (or run the "init" job below once)
-#   3. Give Actions write access to issues: Settings -> Actions -> General ->
-#        Workflow permissions -> "Read and write permissions".
+#   3. Settings -> Actions -> General -> Workflow permissions:
+#        "Read and write permissions" AND tick
+#        "Allow GitHub Actions to create and approve pull requests".
 #
-# Trigger it from the Actions tab (Run workflow) or let the schedule fire it.
+# Trigger it from the Actions tab (Run workflow). There is deliberately no
+# schedule: agents run unattended with write access and your API key, so a
+# human starts each run. Their work arrives as a pull request for you to
+# review; nothing is pushed to the default branch.
+#
+# Security: agents only see issue text and comments written by the repo owner,
+# members and collaborators (plus github-actions[bot]), so outsiders commenting
+# on a public repo can't steer them. Only label issues pm:open that you'd trust
+# an agent to act on.
 name: pm-agents
 
 on:
@@ -25,9 +34,6 @@ on:
         description: "Max tickets per worker (0 = until board empty)"
         default: "0"
         required: true
-  schedule:
-    # Every 30 minutes; drop or edit if you only want manual runs.
-    - cron: "*/30 * * * *"
 
 # Don't let overlapping runs pile up onto the same board.
 concurrency:
@@ -35,8 +41,9 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write   # so agents can commit/push their work
-  issues: write     # so pm can move tickets through their states
+  contents: write       # push the agents' work branch
+  issues: write         # so pm can move tickets through their states
+  pull-requests: write  # open a PR with the agents' work
 
 jobs:
   # Fan out into N identical workers. GitHub caps matrix size at 256.
@@ -51,6 +58,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Don't leave a push credential in .git/config for the agent; only
+          # the final step below pushes, to a fresh branch.
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -88,17 +99,29 @@ jobs:
           chmod +x ./run-agent.sh
           ./run-agent.sh
 
-      - name: Commit any work produced
+      - name: Open a pull request with any work produced
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
+          BRANCH: pm-agent/run-${{ github.run_id }}-worker-${{ matrix.worker }}
+          WORKER: ${{ matrix.worker }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          git config user.name  "pm-agent-${{ matrix.worker }}"
+          git config user.name  "pm-agent-$WORKER"
           git config user.email "pm-agent@users.noreply.github.com"
-          if ! git diff --quiet || ! git diff --cached --quiet; then
+          # Count new (untracked) files too, and commits the agent made itself.
+          if [ -n "$(git status --porcelain)" ]; then
             git add -A
-            git commit -m "pm-agent-${{ matrix.worker }}: work from run ${{ github.run_id }}"
-            git push || echo "push skipped (nothing to push or protected branch)"
-          else
-            echo "no file changes to commit"
+            git commit -m "pm-agent-$WORKER: work from run $GITHUB_RUN_ID"
           fi
+          if [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]; then
+            echo "no changes to propose"
+            exit 0
+          fi
+          git checkout -b "$BRANCH"
+          gh auth setup-git
+          git push origin "$BRANCH"
+          gh pr create --base "$BASE" --head "$BRANCH" \
+            --title "pm-agent-$WORKER: work from run $GITHUB_RUN_ID" \
+            --body "Changes produced by pm agent worker $WORKER in [this run]($RUN_URL). Review before merging; tickets were marked done by the agent."
